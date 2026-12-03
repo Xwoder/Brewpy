@@ -13,15 +13,18 @@ use anyhow::{Context, Result, bail};
 pub struct Python {
     /// 形如 `3.12`
     pub version: String,
-    /// 需要加入 PATH 的目录，形如 `<prefix>/libexec/bin`
-    pub bin_dir: PathBuf,
+    /// 需要前置到 PATH 的目录，按优先级排列；第一个一定包含可执行的 `python3`。
+    ///
+    /// 3.12–3.14 的公式把 `python3` 放在 `libexec/bin`，这里只有一个目录；
+    /// 3.15 起 `python3` 移到了 `bin/`，需要同时保留 `libexec/bin` 里的无版本号命令。
+    pub bin_dirs: Vec<PathBuf>,
     /// 是否安装了对应的 `python-tk@X.Y`
     pub tk: bool,
 }
 
 impl Python {
     pub fn python3(&self) -> PathBuf {
-        self.bin_dir.join("python3")
+        self.bin_dirs[0].join("python3")
     }
 
     /// 解析符号链接后的真实可执行文件，用于判断某个 `python3` 是否来自本公式。
@@ -57,10 +60,9 @@ pub fn brew_prefix() -> Result<PathBuf> {
 pub struct Scan {
     /// 有可用 `python3` 的解释器，按版本排序
     pub usable: Vec<Python>,
-    /// 公式目录存在但缺少 `python3` 的版本。
+    /// 公式目录存在，但 `libexec/bin` 和 `bin` 下都找不到可执行 `python3` 的版本。
     ///
-    /// 实测：预发布版的 `python@3.15` 只提供 `python` 不提供 `python3`，
-    /// 把它加进 PATH 会导致 `python3` 仍然指向别处，所以必须排除并告知用户。
+    /// 这种公式即使把目录加进 PATH，`python3` 也仍会指向别处，所以必须排除并告知用户。
     pub unusable: Vec<String>,
 }
 
@@ -71,9 +73,9 @@ pub fn installed() -> Result<Vec<Python>> {
 
 /// 扫描 `<prefix>/opt` 找出所有 Homebrew Python 解释器。
 ///
-/// 判据是「`<prefix>/libexec/bin/python3` 是否存在且可执行」，而不是对公式名做
-/// 黑名单过滤。这样 `python-tk@3.12`、`python-gdbm@3.15` 这类不含解释器的公式
-/// 会被自动排除，将来 Homebrew 新增同类公式也不需要改代码。
+/// 判据是「公式目录里有没有可执行的 `python3`」，而不是对公式名做黑名单过滤。
+/// 这样 `python-tk@3.12`、`python-gdbm@3.15` 这类不含解释器的公式会被自动排除，
+/// 将来 Homebrew 新增同类公式也不需要改代码。
 pub fn scan() -> Result<Scan> {
     let prefix = brew_prefix()?;
     let opt_dir = prefix.join("opt");
@@ -96,13 +98,14 @@ pub fn scan() -> Result<Scan> {
         };
 
         let formula_prefix = entry.path();
-        let bin_dir = formula_prefix.join("libexec").join("bin");
+        let libexec_bin = formula_prefix.join("libexec").join("bin");
+        let versioned_bin = formula_prefix.join("bin");
 
-        // 关键校验：必须真的有一个 python3 可执行文件。
-        if !is_executable(&bin_dir.join("python3")) {
+        // 关键校验：两种布局里至少有一个可执行的 python3。
+        let Some(bin_dirs) = bin_dirs_for(&libexec_bin, &versioned_bin) else {
             unusable.push(version);
             continue;
-        }
+        };
 
         let tk = opt_dir
             .join(format!("python-tk@{version}"))
@@ -111,7 +114,7 @@ pub fn scan() -> Result<Scan> {
 
         usable.push(Python {
             version,
-            bin_dir,
+            bin_dirs,
             tk,
         });
     }
@@ -119,6 +122,21 @@ pub fn scan() -> Result<Scan> {
     usable.sort_by_key(|p| version_key(&p.version));
     unusable.sort_by_key(|v| version_key(v));
     Ok(Scan { usable, unusable })
+}
+
+/// 按 Homebrew 公式的布局选出需要前置到 PATH 的目录。
+///
+/// 3.12–3.14：`libexec/bin/python3` 存在，且该目录同时提供 `python`、`pip` 等命令。
+/// 3.15 起：`python3` 移到了 `bin/`，`libexec/bin` 只留无版本号链接，两个目录都要前置。
+/// 返回的第一个目录一定包含可执行的 `python3`。
+fn bin_dirs_for(libexec_bin: &Path, versioned_bin: &Path) -> Option<Vec<PathBuf>> {
+    if is_executable(&libexec_bin.join("python3")) {
+        Some(vec![libexec_bin.to_path_buf()])
+    } else if is_executable(&versioned_bin.join("python3")) {
+        Some(vec![versioned_bin.to_path_buf(), libexec_bin.to_path_buf()])
+    } else {
+        None
+    }
 }
 
 /// 按版本号查找，找不到就报错。
@@ -145,9 +163,7 @@ pub struct Current {
 pub fn current(pythons: &[Python]) -> Result<Current> {
     let python3 = which("python3");
 
-    let version = python3
-        .as_ref()
-        .and_then(|p| query_version(p).ok());
+    let version = python3.as_ref().and_then(|p| query_version(p).ok());
 
     let python = python3
         .as_ref()
@@ -276,7 +292,7 @@ mod tests {
     fn find_requires_installed_version() {
         let installed = vec![Python {
             version: "3.12".into(),
-            bin_dir: PathBuf::from("/opt/homebrew/opt/python@3.12/libexec/bin"),
+            bin_dirs: vec![PathBuf::from("/opt/homebrew/opt/python@3.12/libexec/bin")],
             tk: false,
         }];
 
@@ -284,5 +300,57 @@ mod tests {
         // 补丁版本号也应能命中
         assert_eq!(find(&installed, "3.12.1").unwrap().version, "3.12");
         assert!(find(&installed, "3.11").is_err());
+    }
+
+    fn make_executable(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn bin_dirs_prefer_legacy_layout() {
+        let root = std::env::temp_dir().join("brewpy-test-legacy-layout");
+        let libexec_bin = root.join("libexec/bin");
+        let versioned_bin = root.join("bin");
+        std::fs::create_dir_all(&libexec_bin).unwrap();
+        std::fs::create_dir_all(&versioned_bin).unwrap();
+        make_executable(&libexec_bin.join("python3"));
+        make_executable(&versioned_bin.join("python3"));
+
+        assert_eq!(
+            bin_dirs_for(&libexec_bin, &versioned_bin),
+            Some(vec![libexec_bin.clone()])
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn bin_dirs_fall_back_to_new_layout() {
+        let root = std::env::temp_dir().join("brewpy-test-new-layout");
+        let libexec_bin = root.join("libexec/bin");
+        let versioned_bin = root.join("bin");
+        std::fs::create_dir_all(&libexec_bin).unwrap();
+        std::fs::create_dir_all(&versioned_bin).unwrap();
+        make_executable(&versioned_bin.join("python3"));
+
+        assert_eq!(
+            bin_dirs_for(&libexec_bin, &versioned_bin),
+            Some(vec![versioned_bin.clone(), libexec_bin.clone()])
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn bin_dirs_reject_formula_without_interpreter() {
+        let root = std::env::temp_dir().join("brewpy-test-no-interpreter");
+        let libexec_bin = root.join("libexec/bin");
+        let versioned_bin = root.join("bin");
+        std::fs::create_dir_all(&libexec_bin).unwrap();
+        std::fs::create_dir_all(&versioned_bin).unwrap();
+
+        assert_eq!(bin_dirs_for(&libexec_bin, &versioned_bin), None);
+        std::fs::remove_dir_all(&root).ok();
     }
 }
