@@ -2,18 +2,18 @@
 
 用 Rust 写的 Homebrew Python 版本切换器：在 macOS 上，把 `python3` 指向你通过 `brew install python@X.Y` 装的那一个版本，而不是系统自带的那一个。
 
-它只做一件事——**管理 PATH 里的那一个 `<prefix>/opt/python@X.Y/libexec/bin` 目录**。不创建虚拟环境，不接管 `pip`，不修改 Homebrew 的链接。
+它只做一件事——**管理 PATH 里 Homebrew Python 的可执行文件目录**（老版本是 `libexec/bin`，3.15 起还包含 `bin/`）。不创建虚拟环境，不接管 `pip`，不修改 Homebrew 的链接。
 
 ---
 
 ## 为什么需要它
 
-Homebrew 把 `python@3.14` 的可执行文件放在 `libexec/bin` 下，并且默认**不**把它写进 PATH（这是 Homebrew 有意为之，避免覆盖系统 Python）。结果是：
+Homebrew 把各版本 Python 的可执行文件放在公式目录里（`libexec/bin`，3.15 起 `python3` 在 `bin/`），并且默认**不**把它们写进 PATH（这是 Homebrew 有意为之，避免覆盖系统 Python）。结果是：
 
 - `brew install python@3.14` 之后敲 `python3`，拿到的可能还是 3.9 或者别的版本；
 - 手动往 `~/.zshrc` 里加 `export PATH=...` 容易越加越多，切换版本时还得自己记得删掉旧的那条；
 - `python-tk@3.12`、`python-gdbm@3.15` 这些公式名字里也有 `python`，用公式名做黑名单过滤迟早出错；
-- 预发布版（比如 `python@3.15`）只提供 `python` 不提供 `python3`，把它加进 PATH 也不会生效——需要明确告诉你，而不是静默失败。
+- 目录布局还会随版本变化（3.15 起 `python3` 从 `libexec/bin` 移到了 `bin/`），写死单一路径会漏掉新版本——需要逐个校验 `python3` 是否真的可执行，而不是静默跳过。
 
 brewpy 就是为这几件事准备的。
 
@@ -59,14 +59,12 @@ brewpy reset             # 撤销 brewpy 对本终端 PATH 的修改
 ```
 Homebrew prefix: /opt/homebrew
 
-  3.11   /opt/homebrew/opt/python@3.11/libexec/bin
   3.12   /opt/homebrew/opt/python@3.12/libexec/bin   [tk]
 * 3.13   /opt/homebrew/opt/python@3.13/libexec/bin   [default, tk]
   3.14   /opt/homebrew/opt/python@3.14/libexec/bin   [tk]
+  3.15   /opt/homebrew/opt/python@3.15/bin   [tk]
 
 * = 默认版本；用 `brewpy use 3.12` 切换当前终端，`brewpy default 3.12` 设置持久化默认。
-
-已忽略：3.15（缺少 libexec/bin/python3，加入 PATH 也不会生效）
 ```
 
 `brewpy current`：
@@ -101,16 +99,16 @@ active:   3.13
 
 子进程无法修改父 shell 的环境变量，所以 brewpy 把职责拆开：
 
-- **Rust 侧**负责发现、校验、配置：跑 `brew --prefix`，扫描 `<prefix>/opt`，校验 `libexec/bin/python3` 是否真的存在且可执行，读写配置文件，然后把一段 shell 代码打到 stdout；
-- **shell 侧**负责改环境：`eval` 这段代码，把目标目录前置插入 `PATH`，`export BREWPY_ACTIVE_DIR`，`hash -r` 清掉命令缓存。
+- **Rust 侧**负责发现、校验、配置：跑 `brew --prefix`，扫描 `<prefix>/opt`，在 `libexec/bin` 或 `bin` 下找可执行的 `python3`，读写配置文件，然后把一段 shell 代码打到 stdout；
+- **shell 侧**负责改环境：`eval` 这段代码，把目标目录（可能多个）按序前置插入 `PATH`，`export BREWPY_ACTIVE_DIR`，`hash -r` 清掉命令缓存。
 
 ```
 终端启动
   └─ zshrc 执行 eval "$(brewpy init zsh)"
        ├─ 读 ~/.config/brewpy/config.toml → default = 3.14
        ├─ brew --prefix → /opt/homebrew
-       ├─ 扫描 opt，校验 libexec/bin/python3 可执行
-       │     └─ 找不到或不合法 → stderr 警告，跳过激活，不注入 PATH
+       ├─ 扫描 opt，在 libexec/bin 或 bin 下校验 python3 可执行
+       │     └─ 两处都没有 → 列入「已忽略」，跳过激活，不注入 PATH
        └─ 打印 activate 代码 → 定义辅助函数 → PATH 前置插入 → export BREWPY_ACTIVE_DIR → hash -r
 ```
 
@@ -120,7 +118,8 @@ active:   3.13
 
 - **只保存 `opt/` 路径，绝不保存 `Cellar/` 路径。** `Cellar` 目录名带补丁版本号，`brew upgrade` 之后就失效了；`opt/python@X.Y` 是稳定符号链接。
 - **判据是「有没有可执行的 `python3`」，不是公式名黑名单。** 这样 `python-tk@3.12`、`python-gdbm@3.15` 会被自动排除，将来 Homebrew 新增同类公式也不需要改代码。检测不到 `python3` 的版本会被列进 `已忽略` 并说明原因。
-- **激活前先清理。** PATH 前置插入之前会先剔除所有已注入的 `*/opt/python@*/libexec/bin`，切换版本不会留下历史残留，`brew upgrade` 也不用担心旧路径堆积。
+- **兼容两种 Homebrew 布局。** 3.12–3.14 把 `python3` 放在 `libexec/bin`，3.15 起移到 `bin/`；扫描时两处都检查，命中后把所需目录一起前置到 PATH，让 `python3` 和 `python`/`pip` 指向同一版本。
+- **激活前先清理。** PATH 前置插入之前会先剔除所有已注入的 `*/opt/python@*/libexec/bin` 和 `*/opt/python@*/bin`，切换版本不会留下历史残留，`brew upgrade` 也不用担心旧路径堆积。
 - **`activate` 的输出是自包含的。** 即使没跑过 `init`，`eval "$(brewpy activate 3.12)"` 也能工作；辅助函数运行时自探测 shell（zsh 用 `path` 数组，bash 用 `IFS=:` 切分），不依赖可能不可靠的 `$SHELL`。
 - **配置文件原子写入**：先写临时文件（权限 `0600`）再 `rename`，中断时不会留下半截 TOML。
 
